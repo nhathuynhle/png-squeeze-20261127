@@ -1,4 +1,4 @@
-import { constants, deflateRawSync, deflateSync } from 'node:zlib';
+import { constants, deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 
 const FILTER_COUNT = 5;
 const DEFAULT = constants.Z_DEFAULT_STRATEGY;
@@ -124,12 +124,12 @@ function choosePath(height, cost, switchCost) {
   return path;
 }
 
-function combine(rows, path, rowLength, data) {
-  for (let y = 0; y < path.length; y++) {
+function combine(rows, path, rowLength, data, first = 0, last = path.length) {
+  for (let y = first; y < last; y++) {
     const start = y * rowLength;
-    rows[path[y]].copy(data, start, start, start + rowLength);
+    rows[path[y]].copy(data, (y - first) * rowLength, start, start + rowLength);
   }
-  return data;
+  return data.subarray(0, (last - first) * rowLength);
 }
 
 function dictionaryPath(rows, rowLength, height, switchCost, windowBits) {
@@ -154,6 +154,37 @@ function dictionaryPath(rows, rowLength, height, switchCost, windowBits) {
     }
     path[y] = winner;
     rows[winner].copy(data, start, start, end);
+  }
+  return path;
+}
+
+function tilePath(rows, rowLength, height, candidates, tileHeight) {
+  const data = Buffer.allocUnsafe(rowLength * height);
+  const temporary = Buffer.allocUnsafe(rowLength * tileHeight);
+  const path = new Uint8Array(height);
+  const settings = { level: 5, memLevel: 7 };
+  for (let y = 0; y < height; y += tileHeight) {
+    const next = Math.min(y + tileHeight, height);
+    const start = y * rowLength;
+    const end = next * rowLength;
+    settings.dictionary = data.subarray(Math.max(0, start - 32768), start);
+    let best = Infinity;
+    const tried = new Set();
+    for (const candidate of candidates) {
+      const choice = typeof candidate === 'number' ? new Uint8Array(next - y).fill(candidate) : candidate.subarray(y, next);
+      const key = Buffer.from(choice).toString('hex');
+      if (tried.has(key)) continue;
+      tried.add(key);
+      const samples = typeof candidate === 'number'
+        ? rows[candidate].subarray(start, end)
+        : combine(rows, candidate, rowLength, temporary, y, next);
+      const length = deflateRawSync(samples, settings).length;
+      if (length < best) {
+        best = length;
+        path.set(choice, y);
+        samples.copy(data, start);
+      }
+    }
   }
   return path;
 }
@@ -348,16 +379,17 @@ export function compressRows(pixels, width, height, bpp, { fast = false } = {}) 
   candidates.push(choosePath(height, i => sum[i], 0));
   candidates.push(choosePath(height, i => pairs[i] + 0.10 * entropy[i], 0));
   candidates.push(choosePath(height, i => pairs[i] + 0.10 * entropy[i], 12));
+  const fastCount = candidates.length;
   if (!fast) {
     candidates.push(choosePath(height, i => pairs[i], 0));
     candidates.push(choosePath(height, i => entropy[i], 16));
     candidates.push(choosePath(height, i => runs[i] * 0.25 + pairs[i], 12));
     candidates.push(choosePath(height, i => pairs[i] + 0.10 * entropy[i], 30));
-    candidates.push(dictionaryPath(rows, rowLength, height, 1, 13));
     candidates.push(dictionaryPath(rows, rowLength, height, 6, 14));
   }
 
   const screened = [];
+  const quick = [];
   let best;
   let bestChoice;
   function test(choice, level, memLevel, strategy) {
@@ -370,32 +402,41 @@ export function compressRows(pixels, width, height, bpp, { fast = false } = {}) 
   }
 
   const tested = new Set();
-  for (const candidate of candidates) {
+  for (const [index, candidate] of candidates.entries()) {
     const id = (typeof candidate === 'number' ? Buffer.alloc(height, candidate) : Buffer.from(candidate)).toString('hex');
     if (tested.has(id)) continue;
     tested.add(id);
     const length = test(candidate, 6, 8, DEFAULT);
     screened.push({ choice: candidate, length });
+    if (index < fastCount) quick.push({ choice: candidate, length });
   }
   screened.sort((a, b) => a.length - b.length);
+  quick.sort((a, b) => a.length - b.length);
 
-  if (!fast) test(4, 9, 8, DEFAULT);
-  const polished = [];
-  for (const { choice } of screened.slice(0, fast ? 2 : 5)) {
-    let length = test(choice, 9, 8, DEFAULT);
-    if (!fast) length = Math.min(length, test(choice, 9, 8, FILTERED));
-    polished.push({ choice, length });
-  }
+  const polish = new Set(quick.slice(0, 2).map(({ choice }) => choice));
   if (!fast) {
-    polished.sort((a, b) => a.length - b.length);
-    for (const { choice } of polished.slice(0, 2)) {
-      test(choice, 9, 7, DEFAULT);
-      test(choice, 9, 9, DEFAULT);
-      test(choice, 9, 7, FILTERED);
-      test(choice, 9, 9, FILTERED);
+    const choices = [...screened.slice(0, 4).map(({ choice }) => choice), 0, 1, 2, 4];
+    for (const heightOfTile of [10, 24]) {
+      const choice = tilePath(rows, rowLength, height, choices, heightOfTile);
+      screened.push({ choice, length: test(choice, 6, 8, DEFAULT) });
     }
-    const split = splitCompress(dataOf(bestChoice), rowLength);
-    if (split.length < best.length) best = split;
+    screened.sort((a, b) => a.length - b.length);
+    for (const { choice } of screened.slice(0, 3)) polish.add(choice);
+    polish.add(4);
+  }
+
+  for (const choice of polish) test(choice, 9, 8, DEFAULT);
+  if (!fast) {
+    const choice = bestChoice;
+    test(choice, 9, 7, DEFAULT);
+    test(choice, 9, 9, DEFAULT);
+    const data = dataOf(bestChoice);
+    try {
+      const split = splitCompress(data, rowLength);
+      if (split.length < best.length && inflateSync(split).equals(data)) best = split;
+    } catch {
+      // Keep the native zlib stream if block stitching or its validation fails.
+    }
   }
   return best;
 }

@@ -13,12 +13,14 @@ for (const id of readdirSync(inputDir).sort()) {
   let best = source;
   let winner = candidates[0];
 
-  for (const candidate of candidates) {
-    const compressed = compressRows(candidate.pixels, width, height, candidate.bpp, { fast: true });
-    const png = encodeOutput(width, height, candidate, compressed);
-    if (png.length < best.length) {
-      best = png;
-      winner = candidate;
+  if (candidates.length > 1) {
+    for (const candidate of candidates) {
+      const compressed = compressRows(candidate.pixels, width, height, candidate.bpp, { fast: true });
+      const png = encodeOutput(width, height, candidate, compressed);
+      if (png.length < best.length) {
+        best = png;
+        winner = candidate;
+      }
     }
   }
 
